@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, current_app
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify
 from flask_login import login_required, current_user
 from models_mongo import User, Candidate, Feedback, ActivityLog
 from email_service import send_feedback_notification_email
@@ -8,8 +8,6 @@ from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
 import io
 from bson import ObjectId
-import traceback
-import sys
 
 manager_bp = Blueprint('manager', __name__)
 
@@ -28,161 +26,128 @@ def manager_required(f):
 @manager_bp.route('/dashboard')
 @manager_required
 def dashboard():
-    try:
-        # Get assigned candidates
-        from models_mongo import candidates_collection
-        assigned_candidates = list(candidates_collection.find({
-            'manager_email': current_user.email,
-            'status': {'$in': ['New', 'Assigned']}
-        }).sort('created_at', -1))
-        
-        # Get selected candidates
-        selected_candidates = list(candidates_collection.find({
-            'manager_email': current_user.email,
-            'status': 'Selected'
-        }).sort('updated_at', -1))
-        
-        # Get not selected candidates - show ALL rejected candidates to ALL managers
-        # This allows managers to see candidates rejected by other managers for transparency
-        not_selected_candidates = list(candidates_collection.find({
-            'status': {'$in': ['Not Selected', 'Rejected', 'Declined', 'Failed', 'Not Approved']}
-        }).sort('updated_at', -1))
-        
-        # Add a note to each candidate indicating which manager originally rejected them
-        for candidate in not_selected_candidates:
-            if candidate.get('manager_email') != current_user.email:
-                candidate['rejected_by'] = candidate.get('manager_email', 'Unknown Manager')
-            else:
-                candidate['rejected_by'] = 'You'
-        
-        # Get reassigned candidates (candidates that were reassigned by this manager)
-        reassigned_candidates = list(candidates_collection.find({
-            'reassigned_by_manager': current_user.email,
-            'status': 'Pending'
-        }).sort('updated_at', -1))
-        
-        return render_template('manager/dashboard_simple.html', 
-                             assigned_candidates=assigned_candidates,
-                             selected_candidates=selected_candidates,
-                             not_selected_candidates=not_selected_candidates,
-                             reassigned_candidates=reassigned_candidates)
-    except Exception as e:
-        traceback.print_exc(file=sys.stderr)
-        current_app.logger.error("Error in /manager/dashboard: %s", e)
-        return render_template('error.html', message=str(e)), 500
+    # Get assigned candidates
+    from models_mongo import candidates_collection
+    assigned_candidates = list(candidates_collection.find({
+        'manager_email': current_user.email,
+        'status': {'$in': ['New', 'Assigned']}
+    }).sort('created_at', -1))
+    
+    # Get selected candidates
+    selected_candidates = list(candidates_collection.find({
+        'manager_email': current_user.email,
+        'status': 'Selected'
+    }).sort('updated_at', -1))
+    
+    # Get not selected candidates - show ALL rejected candidates to ALL managers
+    # This allows managers to see candidates rejected by other managers for transparency
+    not_selected_candidates = list(candidates_collection.find({
+        'status': {'$in': ['Not Selected', 'Rejected', 'Declined', 'Failed', 'Not Approved']}
+    }).sort('updated_at', -1))
+    
+    # Add a note to each candidate indicating which manager originally rejected them
+    for candidate in not_selected_candidates:
+        if candidate.get('manager_email') != current_user.email:
+            candidate['rejected_by'] = candidate.get('manager_email', 'Unknown Manager')
+        else:
+            candidate['rejected_by'] = 'You'
+    
+    # Get reassigned candidates (candidates that were reassigned by this manager)
+    reassigned_candidates = list(candidates_collection.find({
+        'reassigned_by_manager': current_user.email,
+        'status': 'Pending'
+    }).sort('updated_at', -1))
+    
+    return render_template('manager/dashboard.html', 
+                         assigned_candidates=assigned_candidates,
+                         selected_candidates=selected_candidates,
+                         not_selected_candidates=not_selected_candidates,
+                         reassigned_candidates=reassigned_candidates)
 
 @manager_bp.route('/candidate/<candidate_id>')
 @manager_required
 def candidate_details(candidate_id):
-    try:
-        candidate = Candidate.find_by_id(candidate_id)
-        if candidate:
-            # Allow all managers to view any candidate for transparency
-            # The original assignment check is removed to enable cross-manager visibility
-            
-            # Fetch feedback history for this candidate
-            from models_mongo import feedback_collection
-            feedback_history = list(feedback_collection.find({'candidate_id': candidate_id}).sort('timestamp', -1))
-            
-            # Convert feedback documents to Feedback objects
-            feedback_objects = []
-            for feedback_data in feedback_history:
-                # Check if this feedback needs migration (has status but no rejection_reasons)
-                if (feedback_data.get('status') in ['Not Selected', 'Rejected'] and 
-                    not feedback_data.get('rejection_reasons') and 
-                    candidate.rejection_reasons):
-                    # Migrate rejection reasons from candidate to feedback
-                    feedback_data['rejection_reasons'] = candidate.rejection_reasons
-                    feedback_data['rejection_notes'] = candidate.rejection_notes
-                    # Update the feedback record in the database
-                    feedback_collection.update_one(
-                        {'_id': feedback_data['_id']},
-                        {'$set': {
-                            'rejection_reasons': candidate.rejection_reasons,
-                            'rejection_notes': candidate.rejection_notes
-                        }}
-                    )
-                
-                feedback = Feedback(
-                    candidate_id=feedback_data['candidate_id'],
-                    manager_email=feedback_data['manager_email'],
-                    feedback_text=feedback_data['feedback_text'],
-                    status=feedback_data['status'],
-                    overall_impression=feedback_data.get('overall_impression'),
-                    communication_rating=feedback_data.get('communication_rating'),
-                    technical_rating=feedback_data.get('technical_rating'),
-                    problem_solving_rating=feedback_data.get('problem_solving_rating'),
-                    cultural_fit_rating=feedback_data.get('cultural_fit_rating'),
-                    manager_rating=feedback_data.get('manager_rating'),
-                    rejection_reasons=feedback_data.get('rejection_reasons'),
-                    rejection_notes=feedback_data.get('rejection_notes'),
-                    next_review_date=feedback_data.get('next_review_date'),
-                    timestamp=feedback_data.get('timestamp'),
-                    _id=str(feedback_data['_id'])
-                )
-                feedback_objects.append(feedback)
-            
-            # Also check for feedback stored directly in the candidate document
-            if candidate.manager_feedback:
-                # Handle both string and dictionary formats for manager_feedback
-                if isinstance(candidate.manager_feedback, dict):
-                    # Create a feedback object from candidate data (dictionary format)
-                    candidate_feedback = Feedback(
-                        candidate_id=str(candidate._id),
-                        manager_email=candidate.manager_feedback.get('manager_email', 'Unknown'),
-                        feedback_text=candidate.manager_feedback.get('feedback', ''),
-                        status=candidate.status,
-                        overall_impression=candidate.manager_feedback.get('overall_impression', ''),
-                        communication_rating=candidate.manager_feedback.get('communication_skills', 0),
-                        technical_rating=candidate.manager_feedback.get('technical_skills', 0),
-                        problem_solving_rating=candidate.manager_feedback.get('problem_solving', 0),
-                        cultural_fit_rating=candidate.manager_feedback.get('cultural_fit', 0),
-                        manager_rating=candidate.manager_feedback.get('overall_rating', 0),
-                        rejection_reasons=candidate.rejection_reasons or [],
-                        rejection_notes=candidate.rejection_notes or '',
-                        next_review_date=None,
-                        timestamp=candidate.reviewed_at or candidate.updated_at,
-                        _id=f"candidate_{candidate._id}"
-                    )
-                    feedback_objects.append(candidate_feedback)
-                elif isinstance(candidate.manager_feedback, str):
-                    # Handle string format - create a simple feedback object
-                    candidate_feedback = Feedback(
-                        candidate_id=str(candidate._id),
-                        manager_email='Unknown',
-                        feedback_text=candidate.manager_feedback,  # Use the string as feedback text
-                        status=candidate.status,
-                        overall_impression='',
-                        communication_rating=0,
-                        technical_rating=0,
-                        problem_solving_rating=0,
-                        cultural_fit_rating=0,
-                        manager_rating=0,
-                        rejection_reasons=candidate.rejection_reasons or [],
-                        rejection_notes=candidate.rejection_notes or '',
-                        next_review_date=None,
-                        timestamp=candidate.reviewed_at or candidate.updated_at,
-                        _id=f"candidate_{candidate._id}"
-                    )
-                    feedback_objects.append(candidate_feedback)
-            
-            # Get the latest feedback to pre-fill the form
-            latest_feedback = feedback_objects[0] if feedback_objects else None
-            
-            return render_template('manager/candidate_details.html', 
-                                 candidate=candidate, 
-                                 feedback_history=feedback_objects,
-                                 latest_feedback=latest_feedback)
-        else:
-            flash('Candidate not found', 'error')
-            return redirect(url_for('manager.dashboard'))
     
-    except Exception as e:
-        print(f"Error in candidate details: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        flash(f'Error loading candidate details: {str(e)}', 'error')
-        return redirect(url_for('manager.dashboard'))
+    candidate = Candidate.find_by_id(candidate_id)
+    if candidate:
+        # Allow all managers to view any candidate for transparency
+        # The original assignment check is removed to enable cross-manager visibility
+        
+        # Fetch feedback history for this candidate
+        from models_mongo import feedback_collection
+        feedback_history = list(feedback_collection.find({'candidate_id': candidate_id}).sort('timestamp', -1))
+        
+        # Convert feedback documents to Feedback objects
+        feedback_objects = []
+        for feedback_data in feedback_history:
+            # Check if this feedback needs migration (has status but no rejection_reasons)
+            if (feedback_data.get('status') in ['Not Selected', 'Rejected'] and 
+                not feedback_data.get('rejection_reasons') and 
+                candidate.rejection_reasons):
+                # Migrate rejection reasons from candidate to feedback
+                feedback_data['rejection_reasons'] = candidate.rejection_reasons
+                feedback_data['rejection_notes'] = candidate.rejection_notes
+                # Update the feedback record in the database
+                feedback_collection.update_one(
+                    {'_id': feedback_data['_id']},
+                    {'$set': {
+                        'rejection_reasons': candidate.rejection_reasons,
+                        'rejection_notes': candidate.rejection_notes
+                    }}
+                )
+            
+            feedback = Feedback(
+                candidate_id=feedback_data['candidate_id'],
+                manager_email=feedback_data['manager_email'],
+                feedback_text=feedback_data['feedback_text'],
+                status=feedback_data['status'],
+                overall_impression=feedback_data.get('overall_impression'),
+                communication_rating=feedback_data.get('communication_rating'),
+                technical_rating=feedback_data.get('technical_rating'),
+                problem_solving_rating=feedback_data.get('problem_solving_rating'),
+                cultural_fit_rating=feedback_data.get('cultural_fit_rating'),
+                manager_rating=feedback_data.get('manager_rating'),
+                rejection_reasons=feedback_data.get('rejection_reasons'),
+                rejection_notes=feedback_data.get('rejection_notes'),
+                next_review_date=feedback_data.get('next_review_date'),
+                timestamp=feedback_data.get('timestamp'),
+                _id=str(feedback_data['_id'])
+            )
+            feedback_objects.append(feedback)
+        
+        # Also check for feedback stored directly in the candidate document
+        if candidate.manager_feedback:
+            # Create a feedback object from candidate data
+            candidate_feedback = Feedback(
+                candidate_id=str(candidate._id),
+                manager_email=candidate.manager_feedback.get('manager_email', 'Unknown'),
+                feedback_text=candidate.manager_feedback.get('feedback', ''),
+                status=candidate.status,
+                overall_impression=candidate.manager_feedback.get('overall_impression', ''),
+                communication_rating=candidate.manager_feedback.get('communication_skills', 0),
+                technical_rating=candidate.manager_feedback.get('technical_skills', 0),
+                problem_solving_rating=candidate.manager_feedback.get('problem_solving', 0),
+                cultural_fit_rating=candidate.manager_feedback.get('cultural_fit', 0),
+                manager_rating=candidate.manager_feedback.get('overall_rating', 0),
+                rejection_reasons=candidate.rejection_reasons or [],
+                rejection_notes=candidate.rejection_notes or '',
+                next_review_date=None,
+                timestamp=candidate.reviewed_at or candidate.updated_at,
+                _id=f"candidate_{candidate._id}"
+            )
+            feedback_objects.append(candidate_feedback)
+        
+        # Get the latest feedback to pre-fill the form
+        latest_feedback = feedback_objects[0] if feedback_objects else None
+        
+        return render_template('manager/candidate_details.html', 
+                             candidate=candidate, 
+                             feedback_history=feedback_objects,
+                             latest_feedback=latest_feedback)
+    else:
+        flash('Candidate not found', 'error')
+    
+    return redirect(url_for('manager.dashboard'))
 
 @manager_bp.route('/add_feedback', methods=['POST'])
 @manager_required
@@ -858,30 +823,8 @@ def request_candidates_page():
     try:
         from models_mongo import candidate_requests_collection, users_collection
         
-        # Debug: Print current user email
-        print(f"DEBUG: Current user email: {current_user.email}")
-        print(f"DEBUG: Current user type: {type(current_user.email)}")
-        
         # Get requests for current manager directly from collection
         requests_data = list(candidate_requests_collection.find({'manager_email': current_user.email}))
-        
-        print(f"DEBUG: Found {len(requests_data)} requests for {current_user.email}")
-        for req in requests_data:
-            print(f"DEBUG: Request ID: {req.get('_id')}, Position: {req.get('position_title')}")
-        
-        # If no requests found with exact match, try case-insensitive search
-        if len(requests_data) == 0:
-            print(f"DEBUG: No exact matches found, trying case-insensitive search...")
-            all_requests = list(candidate_requests_collection.find({}))
-            print(f"DEBUG: All requests in database:")
-            for req in all_requests:
-                print(f"  - Manager: '{req.get('manager_email')}', Position: {req.get('position_title')}")
-            
-            # Try case-insensitive match
-            for req in all_requests:
-                if req.get('manager_email', '').lower() == current_user.email.lower():
-                    print(f"DEBUG: Found case-insensitive match: {req.get('_id')}")
-                    requests_data.append(req)
         
         # Process each request with enhanced data
         enhanced_requests = []
@@ -889,7 +832,7 @@ def request_candidates_page():
             request['_id'] = str(request['_id'])
             
             # Add manager information (self in this case)
-            request['requester_name'] = current_user.name
+            request['requester_name'] = f"{current_user.first_name} {current_user.last_name}"
             request['requester_email'] = current_user.email
             
             # Map correct field names for template
@@ -958,9 +901,7 @@ def request_candidates_page():
                              
     except Exception as e:
         print(f"Error loading candidate requests: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        flash(f'Error loading candidate requests: {str(e)}', 'error')
+        flash('Error loading candidate requests', 'error')
         return render_template('manager/request_candidates.html', 
                              requests=[],
                              total_requested=0,
